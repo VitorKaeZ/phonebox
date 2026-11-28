@@ -1,0 +1,10 @@
+{
+  "name": "PhoneBox · AtlasOS",
+  "short_name": "PhoneBox",
+  "start_url": "/panel/",
+  "scope": "/panel/",
+  "display": "standalone",
+  "orientation": "landscape",
+  "background_color": "#090c12",
+  "theme_color": "#090c12"
+}

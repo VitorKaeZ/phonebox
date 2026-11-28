@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="pt-BR">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="robots" content="noindex, nofollow" />
+    <title>Visual do Atlas</title>
+    <script>
+      // Lock 1 (Atlas panel spec): runs inside <iframe sandbox="allow-scripts allow-popups">
+      // with opaque origin, zero cookies/storage and CSP connect-src 'none'. Accepts ONE HTML
+      // payload via postMessage from window.parent and writes it over itself.
+      (function () {
+        var rendered = false;
+        window.addEventListener('message', function (event) {
+          if (rendered || event.source !== window.parent) return;
+          var data = event.data;
+          if (!data || data.source !== 'atlas-panel' || data.type !== 'render' || typeof data.html !== 'string') return;
+          rendered = true;
+          document.open();
+          document.write(data.html);
+          document.close();
+        });
+        window.parent.postMessage({ source: 'atlas-visual', type: 'ready' }, '*');
+      })();
+    </script>
+  </head>
+  <body></body>
+</html>

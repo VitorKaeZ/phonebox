@@ -53,6 +53,24 @@ public sealed class SessionTitleTests : IDisposable
     }
 
     [Fact]
+    public void SessionsInCcswapAccountHomes_AreListedWithTheGlobalOnes_ButNotAtlasCodeRunFiles()
+    {
+        Chat();
+        var accountSessions = Path.Combine(_root, ".local", "share", "ccswap", "homes", "slot-2", "sessions");
+        Directory.CreateDirectory(accountSessions);
+        File.WriteAllText(Path.Combine(accountSessions, "8.json"), JsonSerializer.Serialize(new
+        { pid = 8, sessionId = "sess-account", cwd = "/Users/test/other", status = "busy", entrypoint = "cli" }));
+        // Atlas Code's short-lived run files are left out: its chats come from its bridge instead
+        File.WriteAllText(Path.Combine(accountSessions, "9.json"), JsonSerializer.Serialize(new
+        { pid = 9, sessionId = "sess-atlas", cwd = "/Users/test/atlas", status = "busy", entrypoint = "t3-code" }));
+
+        var sessions = SessionMonitor.ReadClaude(_root, pid => pid is 7 or 8 or 9).OrderBy(s => s.Pid).ToList();
+
+        Assert.Equal(["claude:sess-1", "claude:sess-account"], sessions.Select(s => s.Id));
+        Assert.Equal("other", sessions[1].Project);
+    }
+
+    [Fact]
     public void ANameTheUserGaveBeatsAGeneratedTitle_AndTheNewestGeneratedTitleWins()
     {
         Chat(name: "My own name", nameSource: "user");

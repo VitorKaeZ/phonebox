@@ -127,6 +127,9 @@ public sealed partial class DiscordMonitor(ConfigStore config, ILogger<DiscordMo
 
     /// <summary>The user cancelled, the approval timed out or Discord refused the secret: retrying cannot help until the settings change.</summary>
     /// <param name="prompt">Whether the approval itself was declined or not answered in time (not a failure after it).</param>
+    /// <summary>Discord is running but could not take the login right now: reconnect and try again (an IOException, so it is never taken for a refusal).</summary>
+    private sealed class DiscordRetryException(string message) : IOException(message);
+
     private sealed class LoginRefusedException(string message, bool prompt = false) : Exception(message) { public bool Prompt => prompt; }
 
     // The permissions of the current login, and the optional ones (ExtraScopes) that were declined, each on its own. A
@@ -177,7 +180,7 @@ public sealed partial class DiscordMonitor(ConfigStore config, ILogger<DiscordMo
             }
             catch (Exception ex) when (!ct.IsCancellationRequested)
             {
-                var msg = ex is IOException or TimeoutException or SocketException ? "Discord is not running" : ex.Message;
+                var msg = ex is DiscordRetryException ? ex.Message : ex is IOException or TimeoutException or SocketException ? "Discord is not running" : ex.Message;
                 _snap = Empty(msg);
                 if (msg != lastError) { log.LogInformation("discord: {Msg}", msg); lastError = msg; }
             }
@@ -322,7 +325,12 @@ public sealed partial class DiscordMonitor(ConfigStore config, ILogger<DiscordMo
                 if (tokens is not null) SaveTokens(tokens); // at once: the refresh token it replaces may no longer work
             }
             if (tokens is not null)
-                try { user = await Auth(tokens, ct); } catch (Exception ex) { log.LogInformation("discord: saved login no longer works ({Msg})", ex.Message); }
+                // No answer is not a rejected login: Discord is often still starting. Asking for a new login on this
+                // connection would hit the AUTHENTICATE it is still working on ("Already authing") and stop for good,
+                // so reconnect and try the saved login again instead.
+                try { user = await Auth(tokens, ct); }
+                catch (TimeoutException) { throw new DiscordRetryException("Discord did not answer the saved login yet; trying again"); }
+                catch (Exception ex) { log.LogInformation("discord: saved login no longer works ({Msg})", ex.Message); }
         }
         user ??= await Login(cfg, WantedScopes(cfg), ct);
         // logged in, but without a permission that was wanted: asking again every pass would not change that
@@ -337,6 +345,8 @@ public sealed partial class DiscordMonitor(ConfigStore config, ILogger<DiscordMo
         JsonNode? granted;
         try { granted = await Request("AUTHORIZE", AuthorizeArgs(cfg.ClientId, extras), null, ct, TimeSpan.FromMinutes(2)); }
         catch (TimeoutException) { throw new LoginRefusedException("PhoneBox was not approved in Discord in time." + retry, prompt: true); }
+        // Discord still busy with an earlier login on this connection: not your answer, so reconnect and try again
+        catch (Exception ex) when (IsBusy(ex.Message)) { throw new DiscordRetryException($"Discord was busy with another login ({ex.Message}); trying again"); }
         catch (Exception ex) when (ex is not (OperationCanceledException or IOException)) { throw new LoginRefusedException(Refusal(ex.Message) + retry, prompt: true); }
         // no answer at all means the connection ended (Discord closed or restarted): that is not a refusal
         var code = granted?["code"]?.GetValue<string>() ?? throw new IOException("Discord closed the connection");
@@ -372,6 +382,9 @@ public sealed partial class DiscordMonitor(ConfigStore config, ILogger<DiscordMo
     /// Why AUTHORIZE was refused. <c>Missing "redirect_uri"</c> means the application has no saved redirect (#316), but
     /// it reads like a fault in the request, so the message says where to add it.
     /// </summary>
+    /// <summary>Whether Discord turned a login away only because another one was still running ("Already authing").</summary>
+    internal static bool IsBusy(string discordMessage) => discordMessage.Contains("Already authing", StringComparison.OrdinalIgnoreCase);
+
     internal static string Refusal(string discordMessage) =>
         discordMessage.Contains("Missing \"redirect_uri\"", StringComparison.Ordinal)
             ? $"Discord login was refused ({discordMessage}). Add {Redirect} under OAuth2 › Redirects in the Discord Developer Portal and click Save Changes."

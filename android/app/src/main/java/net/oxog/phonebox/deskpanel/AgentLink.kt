@@ -208,6 +208,26 @@ class AgentLink(private val context: Context) {
         return Reply(503, "application/json", ByteArrayInputStream("""{"error":"offline"}""".toByteArray()))
     }
 
+    /** Request with explicit timeout and headers (used for Atlas API calls, TTS audio, SSE streams and live /panel/ sync). */
+    fun requestWithTimeout(
+        method: String,
+        pathAndQuery: String,
+        readTimeoutMs: Int,
+        body: ByteArray? = null,
+        contentType: String? = null,
+        headers: Map<String, String> = emptyMap(),
+    ): Reply {
+        usb(method, pathAndQuery, readTimeoutMs, body, contentType, headers)?.let {
+            route = Route.USB
+            return it
+        }
+        wifi(method, pathAndQuery, readTimeoutMs, body, contentType, headers = headers)?.let {
+            route = Route.WIFI
+            return it
+        }
+        return Reply(503, "application/json", ByteArrayInputStream("""{"error":"offline"}""".toByteArray()))
+    }
+
     private fun sendBridgeClipboard(path: String, body: ByteArray?, contentType: String?): Reply {
         val usbPin = UsbKey.pin(context)
         val paired = activePc()

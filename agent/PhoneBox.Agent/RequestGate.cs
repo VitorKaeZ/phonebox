@@ -77,7 +77,33 @@ internal sealed class RequestGate(int localPort, string[] sameOrigins, UsbLink u
         {
             // The phone's key opens the panel API; the separate webhook key opens only the webhook endpoints, in a header
             // or, for senders that cannot set headers, in ?token= (URLs end up in logs, so it must not be the phone's key).
+            // A tablet browser / PWA can also open /panel/?token=<phone-key> once to exchange it for an HttpOnly cookie.
             var lan = config.Get().Lan;
+            if (ctx.Request.Method == "GET" && ctx.Request.Path.StartsWithSegments("/panel")
+                && lan.Enabled && !string.IsNullOrEmpty(lan.Token)
+                && !string.Equals(lan.Token, lan.WebhookToken, StringComparison.Ordinal)
+                && Lan.MatchesQuery(ctx.Request.Query["token"], lan.Token))
+            {
+                ctx.Response.Cookies.Append("pb_panel", lan.Token, new CookieOptions
+                {
+                    HttpOnly = true,
+                    Secure = true,
+                    SameSite = SameSiteMode.Strict,
+                    Path = "/",
+                    MaxAge = TimeSpan.FromDays(30),
+                });
+                var cleanPath = ctx.Request.Path.Value?.EndsWith('/') == true ? ctx.Request.Path.Value : "/panel/";
+                ctx.Response.Redirect(cleanPath);
+                return;
+            }
+            var panelCookie = ctx.Request.Cookies["pb_panel"];
+            if (Lan.AuthorizePanelBrowser(lan, ctx.Request.Path, ctx.Request.Host.Value ?? "", origin, panelCookie))
+            {
+                ctx.Response.Headers.CacheControl = "no-store";
+                ctx.Response.Headers["X-Frame-Options"] = ctx.Request.Path.StartsWithSegments("/panel") ? "SAMEORIGIN" : "DENY";
+                await next();
+                return;
+            }
             var access = Lan.AuthorizeRequest(lan, ctx.Request.Method, ctx.Request.Path, origin,
                 ctx.Request.Headers.Authorization, ctx.Request.Query["token"]);
             if (access == Lan.LanAccess.Denied)

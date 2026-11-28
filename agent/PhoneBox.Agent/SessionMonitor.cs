@@ -91,6 +91,7 @@ public sealed partial class SessionMonitor(ILogger<SessionMonitor> log, ConfigSt
             try { list.AddRange(ReadClaude(titles: ShareTitles)); } catch (Exception ex) { log.LogDebug("claude sessions: {Msg}", ex.Message); }
             var (extraRows, extraDirs) = ReadExtraClaude(config?.Get().Claude.ExtraCredentialDirs ?? [], taken: list.Select(s => s.Id).ToList());
             list.AddRange(extraRows);
+            try { list.AddRange(await AtlasCodeApprovals.ReadSessionsAsync(ct)); } catch (Exception ex) { log.LogDebug("atlas code sessions: {Msg}", ex.Message); }
             try { list.AddRange(ReadCodex()); } catch (Exception ex) { log.LogDebug("codex sessions: {Msg}", ex.Message); }
             try { list.AddRange(ReadGrok()); } catch (Exception ex) { log.LogDebug("grok sessions: {Msg}", ex.Message); }
             if (config?.Get().WorkBuddy.Sessions == true)
@@ -268,6 +269,19 @@ public sealed partial class SessionMonitor(ILogger<SessionMonitor> log, ConfigSt
     internal static bool IsClaudeMemObserver(string cwd) =>
         (cwd.Replace('\\', '/').TrimEnd('/') + "/").Contains("/.claude-mem/observer-sessions/", StringComparison.OrdinalIgnoreCase);
 
+    /// <summary>
+    /// Where Claude Code writes its live session files: ~/.claude/sessions, plus the per-account homes of ccswap
+    /// (~/.local/share/ccswap/homes/*), which Atlas Code runs Claude in through CLAUDE_CONFIG_DIR.
+    /// </summary>
+    internal static IEnumerable<string> ClaudeSessionDirs(string home)
+    {
+        var dirs = new List<string> { Path.Combine(home, ".claude", "sessions") };
+        var accountHomes = Path.Combine(home, ".local", "share", "ccswap", "homes");
+        if (Directory.Exists(accountHomes))
+            dirs.AddRange(Directory.EnumerateDirectories(accountHomes).Select(d => Path.Combine(d, "sessions")).Order());
+        return dirs.Where(Directory.Exists);
+    }
+
     /// <param name="linuxAlive">For sessions running inside WSL (<paramref name="homeDir"/> is then the distro user's
     /// home on the \\wsl.localhost share): whether the Linux process with this PID and start time (the status file's
     /// procStart, in clock ticks) still runs. Its PIDs mean nothing to Windows, so they are neither checked against
@@ -278,9 +292,9 @@ public sealed partial class SessionMonitor(ILogger<SessionMonitor> log, ConfigSt
     {
         var claudeDir = configDir ?? Path.Combine(homeDir ?? Home, ".claude");
         var aliveCheck = isAlive ?? Alive;
-        var dir = Path.Combine(claudeDir, "sessions");
-        if (!Directory.Exists(dir)) yield break;
-        foreach (var file in Directory.EnumerateFiles(dir, "*.json"))
+        // a given config folder is read alone; otherwise ~/.claude plus the ccswap account homes Atlas Code runs Claude in
+        var dirs = configDir is not null ? new[] { Path.Combine(claudeDir, "sessions") }.Where(Directory.Exists) : ClaudeSessionDirs(homeDir ?? Home);
+        foreach (var file in dirs.SelectMany(dir => Directory.EnumerateFiles(dir, "*.json")))
         {
             AgentSession? s = null;
             try
@@ -305,6 +319,8 @@ public sealed partial class SessionMonitor(ILogger<SessionMonitor> log, ConfigSt
                 var project = Path.GetFileName(cwd.TrimEnd('\\', '/'));
 
                 if (IsCodexBarProbe(cwd) || IsClaudeMemObserver(cwd)) continue;
+                // Atlas Code's own runs: its chats come from its bridge (AtlasCodeApprovals.ReadSessionsAsync)
+                if (Str(r, "entrypoint") == "t3-code") continue;
 
                 s = new AgentSession(
                     Id: "claude:" + (Str(r, "sessionId") ?? pid.ToString()),

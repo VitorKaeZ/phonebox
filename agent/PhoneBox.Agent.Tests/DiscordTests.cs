@@ -698,6 +698,13 @@ public sealed class DiscordTests : IDisposable
 
     // An application without a saved redirect gets "Missing redirect_uri" from AUTHORIZE (#316): say where to add it.
     [Fact]
+    public void AlreadyAuthingIsBusyNotARefusal()
+    {
+        Assert.True(DiscordMonitor.IsBusy("Already authing"));
+        Assert.False(DiscordMonitor.IsBusy("OAuth2 Error: access_denied"));
+    }
+
+    [Fact]
     public void A_refusal_for_a_missing_redirect_says_where_to_add_it()
     {
         var missing = DiscordMonitor.Refusal("OAuth2 Error: invalid_request: Missing \"redirect_uri\" in request.");

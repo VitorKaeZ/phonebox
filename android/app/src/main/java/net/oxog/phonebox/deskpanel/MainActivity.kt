@@ -459,10 +459,33 @@ class MainActivity : Activity(), SensorEventListener {
             }
         }
         web.webViewClient = object : WebViewClient() {
+            @Volatile private var remotePanelAlive = true
+
             override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest): WebResourceResponse? {
                 val url = request.url
                 if (url.host == ASSET_HOST && url.path?.startsWith("/agent/") == true)
                     return if (fromPanel(request)) proxy(request) else FORBIDDEN()
+                if (url.host == ASSET_HOST && url.path?.startsWith("/assets/www/") == true && request.method == "GET") {
+                    val rel = url.path!!.removePrefix("/assets/www/")
+                    if (rel == "index.html") remotePanelAlive = true
+                    if (remotePanelAlive && isSyncablePanelAsset(rel)) {
+                        val remote = link.requestWithTimeout("GET", "/panel/$rel", if (rel == "index.html") 1500 else 2500)
+                        if (remote.code == 200) {
+                            val mime = panelMimeFor(rel, remote.contentType)
+                            val hdrs = if (rel == "atlas/visual-frame.html") VISUAL_FRAME_HEADERS else NO_STORE
+                            return WebResourceResponse(mime, "utf-8", 200, "OK", hdrs, remote.body)
+                        } else {
+                            runCatching { remote.body.close() }
+                            if (rel == "index.html") remotePanelAlive = false
+                        }
+                    }
+                    val r = assetLoader.shouldInterceptRequest(url)
+                    if (r != null) {
+                        if (rel.endsWith(".js")) r.mimeType = "text/javascript"
+                        if (rel == "atlas/visual-frame.html") r.responseHeaders = VISUAL_FRAME_HEADERS
+                    }
+                    return r
+                }
                 val r = assetLoader.shouldInterceptRequest(url)
                 // the panel is made of ES modules, which need a JavaScript MIME type
                 if (r != null && url.path?.endsWith(".js") == true) r.mimeType = "text/javascript"
@@ -701,6 +724,9 @@ class MainActivity : Activity(), SensorEventListener {
         dictation.cancel(0)
         sensors?.unregisterListener(this)
         stream.stop()
+        atlasStreams.values.forEach { runCatching { it.close() } }
+        atlasStreams.clear()
+        atlasPool.shutdownNow()
         link.trackpadSocket.close()
         link.close()
         if (hasWeb) {
@@ -992,14 +1018,166 @@ class MainActivity : Activity(), SensorEventListener {
 
         @JavascriptInterface
         fun cancelListening(key: String, id: Int) { if (ok(key) && id > 0) dictation.cancel(id) }
+
+        /**
+         * Async HTTP request to /api/atlas/... carrying JSON bodies or receiving binary audio/wav over USB/Wi-Fi.
+         * Delivers result to JS via window.__pbAtlasResp(reqId, payloadJson).
+         */
+        @JavascriptInterface
+        fun atlasFetch(key: String, reqId: String, method: String, pathAndQuery: String, body: String?, contentType: String?, expectBinary: Boolean) {
+            if (!ok(key) || !pathAndQuery.startsWith("/api/atlas/")) {
+                deliverAtlasResp(reqId, 403, "", false, "")
+                return
+            }
+            val cleanMethod = method.uppercase()
+            if (cleanMethod !in setOf("GET", "POST", "PUT", "PATCH", "DELETE")) {
+                deliverAtlasResp(reqId, 405, "", false, "")
+                return
+            }
+            atlasPool.execute {
+                try {
+                    val bytes = body?.toByteArray(Charsets.UTF_8)
+                    val ct = contentType?.takeIf { it.isNotEmpty() } ?: if (bytes != null) "application/json" else null
+                    val reply = link.requestWithTimeout(cleanMethod, pathAndQuery, 30_000, bytes, ct)
+                    val raw = runCatching { reply.body.use { it.readBytes() } }.getOrDefault(ByteArray(0))
+                    val isBin = expectBinary || reply.contentType?.startsWith("audio/", ignoreCase = true) == true
+                    val encoded = if (isBin) android.util.Base64.encodeToString(raw, android.util.Base64.NO_WRAP) else String(raw, Charsets.UTF_8)
+                    deliverAtlasResp(reqId, reply.code, reply.contentType ?: "", isBin, encoded)
+                } catch (e: Exception) {
+                    deliverAtlasResp(reqId, 502, "application/json", false, JSONObject().put("error", e.message ?: "offline").toString())
+                }
+            }
+        }
+
+        /** Async SSE stream to /api/atlas/... over USB/Wi-Fi. Delivers frames to window.__pbAtlasStream(reqId, frameJson). */
+        @JavascriptInterface
+        fun atlasStreamStart(key: String, reqId: String, method: String, pathAndQuery: String, body: String?, lastEventId: String?) {
+            if (!ok(key) || !pathAndQuery.startsWith("/api/atlas/")) {
+                deliverAtlasStream(reqId, JSONObject().put("kind", "error").put("status", 403).put("message", "Forbidden"))
+                return
+            }
+            val cleanMethod = method.uppercase()
+            if (cleanMethod !in setOf("GET", "POST")) {
+                deliverAtlasStream(reqId, JSONObject().put("kind", "error").put("status", 405).put("message", "Method not allowed"))
+                return
+            }
+            atlasPool.execute {
+                var closeable: java.io.Closeable? = null
+                try {
+                    val bytes = body?.toByteArray(Charsets.UTF_8)
+                    val hdrs = mutableMapOf("Accept" to "text/event-stream")
+                    if (!lastEventId.isNullOrEmpty()) hdrs["Last-Event-ID"] = lastEventId
+                    val reply = link.requestWithTimeout(cleanMethod, pathAndQuery, 120_000, bytes, if (bytes != null) "application/json" else null, hdrs)
+                    val streamBody = reply.body
+                    closeable = streamBody
+                    atlasStreams[reqId] = streamBody
+                    if (reply.code == 204 || reply.code == 404) {
+                        deliverAtlasStream(reqId, JSONObject().put("kind", "end").put("status", reply.code))
+                        return@execute
+                    }
+                    if (reply.code !in 200..299) {
+                        val txt = runCatching { reply.body.readBytes().toString(Charsets.UTF_8) }.getOrDefault("")
+                        deliverAtlasStream(reqId, JSONObject().put("kind", "error").put("status", reply.code).put("message", txt.ifEmpty { "HTTP ${reply.code}" }))
+                        return@execute
+                    }
+                    val reader = java.io.BufferedReader(java.io.InputStreamReader(reply.body, Charsets.UTF_8))
+                    var eventName = "message"
+                    var eventId: String? = null
+                    val dataLines = StringBuilder()
+                    var hasData = false
+                    fun flushFrame() {
+                        if (!hasData) {
+                            eventName = "message"; eventId = null; return
+                        }
+                        val obj = JSONObject()
+                            .put("kind", "frame")
+                            .put("event", eventName)
+                            .put("data", dataLines.toString())
+                        if (eventId != null) obj.put("id", eventId)
+                        deliverAtlasStream(reqId, obj)
+                        eventName = "message"; eventId = null; dataLines.setLength(0); hasData = false
+                    }
+                    while (!destroyed && atlasStreams.containsKey(reqId)) {
+                        val line = reader.readLine() ?: break
+                        when {
+                            line.isEmpty() -> flushFrame()
+                            line.startsWith(":") -> {}
+                            line.startsWith("event:") -> eventName = line.substring(6).trim().ifEmpty { "message" }
+                            line.startsWith("id:") -> eventId = line.substring(3).trim()
+                            line.startsWith("data:") -> {
+                                if (hasData) dataLines.append('\n')
+                                dataLines.append(line.substring(5).trimStart())
+                                hasData = true
+                            }
+                        }
+                    }
+                    flushFrame()
+                    deliverAtlasStream(reqId, JSONObject().put("kind", "end").put("status", 200))
+                } catch (e: Exception) {
+                    if (atlasStreams.containsKey(reqId)) {
+                        deliverAtlasStream(reqId, JSONObject().put("kind", "error").put("status", 502).put("message", e.message ?: "stream error"))
+                    }
+                } finally {
+                    atlasStreams.remove(reqId)
+                    runCatching { closeable?.close() }
+                }
+            }
+        }
+
+        @JavascriptInterface
+        fun atlasStreamCancel(key: String, reqId: String) {
+            if (!ok(key)) return
+            atlasStreams.remove(reqId)?.let { runCatching { it.close() } }
+        }
+    }
+
+    private val atlasPool = java.util.concurrent.Executors.newCachedThreadPool()
+    private val atlasStreams = java.util.concurrent.ConcurrentHashMap<String, java.io.Closeable>()
+
+    private fun deliverAtlasResp(reqId: String, status: Int, contentType: String, base64: Boolean, body: String) {
+        val json = JSONObject()
+            .put("status", status)
+            .put("contentType", contentType)
+            .put("base64", base64)
+            .put("body", body)
+            .toString()
+        runOnUiThread {
+            if (!destroyed && hasWeb) {
+                web.evaluateJavascript("window.__pbAtlasResp && window.__pbAtlasResp(${JSONObject.quote(reqId)}, ${JSONObject.quote(json)})", null)
+            }
+        }
+    }
+
+    private fun deliverAtlasStream(reqId: String, payload: JSONObject) {
+        val json = payload.toString()
+        runOnUiThread {
+            if (!destroyed && hasWeb) {
+                web.evaluateJavascript("window.__pbAtlasStream && window.__pbAtlasStream(${JSONObject.quote(reqId)}, ${JSONObject.quote(json)})", null)
+            }
+        }
     }
 
     companion object {
         private const val ASSET_HOST = "appassets.androidplatform.net"
         private val NO_STORE = mapOf("Cache-Control" to "no-store")
+        private val VISUAL_FRAME_HEADERS = mapOf(
+            "Cache-Control" to "no-store",
+            "Content-Security-Policy" to "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; font-src data:; connect-src 'none'; form-action 'none'; base-uri 'none'; frame-src 'none'; object-src 'none'",
+        )
         private const val PANEL_HEADER = "X-PhoneBox-Panel"
         private val READ_ONLY_IMAGES = setOf("/agent/api/art", "/agent/api/procs/icon", "/agent/api/controls/radio-logo", "/agent/api/apps/icon", "/agent/api/discord/img", "/agent/api/shortcuts/icon",
             "/agent/api/steam/cover", "/agent/api/wallpaper")
         private fun FORBIDDEN() = WebResourceResponse("text/plain", "utf-8", 403, "Forbidden", NO_STORE, java.io.ByteArrayInputStream(ByteArray(0)))
+        private fun isSyncablePanelAsset(rel: String): Boolean =
+            rel.matches(Regex("^(widgets/|atlas/)?[A-Za-z0-9_.-]+$")) && !rel.contains("..") && !rel.startsWith("locale-")
+        private fun panelMimeFor(rel: String, contentType: String?): String = when {
+            rel.endsWith(".js") -> "text/javascript"
+            rel.endsWith(".css") -> "text/css"
+            rel.endsWith(".html") -> "text/html"
+            rel.endsWith(".webmanifest") -> "application/manifest+json"
+            rel.endsWith(".svg") -> "image/svg+xml"
+            !contentType.isNullOrBlank() -> contentType.substringBefore(';').trim()
+            else -> "application/octet-stream"
+        }
     }
 }

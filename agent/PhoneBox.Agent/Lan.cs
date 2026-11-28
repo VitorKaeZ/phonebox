@@ -101,7 +101,7 @@ public static class Lan
         // the Steam library widget: the list of installed games, an installed game's cover (the tiles' <img>), and starting a
         // game (off unless the asking widget, on an enabled page, allows it). /api/steam/games, the settings page's picker, stays local.
         || path == "/api/steam/library" || path == "/api/steam/cover" || path == "/api/steam/launch"
-        || path.StartsWithSegments("/api/widget") || path.StartsWithSegments("/api/calendar") || path.StartsWithSegments("/api/feeds") || path.StartsWithSegments("/api/photos") || path == "/api/camera" || path == "/api/spectrum" || path.StartsWithSegments("/api/docker") || path.StartsWithSegments("/api/obs") || path.StartsWithSegments("/api/discord") || path == "/api/steam" || path == "/api/steam/avatar" || path.StartsWithSegments("/api/batteries") || path.StartsWithSegments("/api/ha/states") || path.StartsWithSegments("/api/ha/toggle") || path.StartsWithSegments("/api/approvals") || path.StartsWithSegments("/api/rules/pause") || path.StartsWithSegments("/api/phone/battery") || path.StartsWithSegments("/api/stream") || path.StartsWithSegments("/api/trackpad") || path == "/api/pair/claim" || path == "/api/wake/macs" || path == "/api/bridge/clipboard" || path == "/api/bridge/stream" || path == "/api/bridge/notification" || IsWebhook(path);
+        || path.StartsWithSegments("/api/widget") || path.StartsWithSegments("/api/calendar") || path.StartsWithSegments("/api/feeds") || path.StartsWithSegments("/api/photos") || path == "/api/camera" || path == "/api/spectrum" || path.StartsWithSegments("/api/docker") || path.StartsWithSegments("/api/obs") || path.StartsWithSegments("/api/discord") || path == "/api/steam" || path == "/api/steam/avatar" || path.StartsWithSegments("/api/batteries") || path.StartsWithSegments("/api/ha/states") || path.StartsWithSegments("/api/ha/toggle") || path.StartsWithSegments("/api/approvals") || path.StartsWithSegments("/api/rules/pause") || path.StartsWithSegments("/api/phone/battery") || path.StartsWithSegments("/api/stream") || path.StartsWithSegments("/api/trackpad") || path == "/api/pair/claim" || path == "/api/wake/macs" || path == "/api/bridge/clipboard" || path == "/api/bridge/stream" || path == "/api/bridge/notification" || path.StartsWithSegments("/api/atlas") || path.StartsWithSegments("/panel") || IsWebhook(path);
 
     /// <summary>
     /// The one Wi-Fi path that needs no key: a phone pairing without USB trades a one-time code for it (see
@@ -128,6 +128,26 @@ public static class Lan
             return LanAccess.Webhook;
         if (IsPairingClaim(method, path)) return LanAccess.PairingClaim;
         return LanAccess.Denied;
+    }
+
+    /// <summary>
+    /// Cookie-authenticated LAN browser/PWA session for the panel (/panel/* and /api/* allow-listed for the phone).
+    /// Requires the phone's Wi-Fi token (distinct from the webhook token) in the HttpOnly cookie and, when an Origin
+    /// header is present, strictly the same host over HTTPS (blocking cross-site requests).
+    /// </summary>
+    internal static bool AuthorizePanelBrowser(LanConfig lan, PathString path, string host, string origin, string? cookieToken)
+    {
+        if (!lan.Enabled || string.IsNullOrEmpty(lan.Token) || string.IsNullOrEmpty(cookieToken)) return false;
+        if (string.Equals(lan.Token, lan.WebhookToken, StringComparison.Ordinal)) return false;
+        if (!MatchesQuery(cookieToken, lan.Token)) return false;
+        if (!string.IsNullOrEmpty(origin))
+        {
+            if (!Uri.TryCreate(origin, UriKind.Absolute, out var origUri)) return false;
+            if (!string.Equals(origUri.Scheme, "https", StringComparison.OrdinalIgnoreCase)) return false;
+            var expectedHost = origUri.IsDefaultPort ? origUri.Host : $"{origUri.Host}:{origUri.Port}";
+            if (!string.Equals(expectedHost, host, StringComparison.OrdinalIgnoreCase)) return false;
+        }
+        return path.StartsWithSegments("/panel") || path == "/favicon.ico" || AllowedOverLan(path);
     }
 
     public static IPAddress Any => IPAddress.Any;

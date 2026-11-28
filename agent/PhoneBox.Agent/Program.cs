@@ -119,12 +119,14 @@ builder.Services.AddSingleton<HomeAssistant>();
 builder.Services.AddSingleton<AppConsole>();
 builder.Services.AddSingleton<Dictation>();
 builder.Services.AddSingleton<SpectrumAnalyzer>();
+builder.Services.AddSingleton<AtlasProxy>();
 AddMonitor<SystemMonitor>(builder.Services);
 AddMonitor<MediaMonitor>(builder.Services);
 AddMonitor<QuotaMonitor>(builder.Services);
 AddMonitor<ProcessMonitor>(builder.Services);
 AddMonitor<SessionMonitor>(builder.Services);
 AddMonitor<OpenCodeApprovals>(builder.Services);
+AddMonitor<AtlasCodeApprovals>(builder.Services);
 AddMonitor<FeedMonitor>(builder.Services);
 builder.Services.AddSingleton<PhotoFrame>();
 builder.Services.AddSingleton<CameraFeeds>();
@@ -240,11 +242,12 @@ app.MapPost("/api/controls/radio-directory/check", async (HttpRequest req, Cance
     return Results.Json(new { results });
 });
 
-// The panel in a desktop browser (the layout editor's live preview, /panel/) calls the API as /agent/api/..., the same
-// path the phone uses; on the local port that is simply /api/... Routing runs after this, so it sees the new path.
+// The panel in a browser (desktop /panel/ or authenticated LAN PWA) calls the API as /agent/api/..., the same
+// path the phone uses; rewrite it to /api/... before routing and RequestGate so both ports share the same endpoints.
 app.Use((ctx, next) =>
 {
-    if (ctx.Connection.LocalPort == Port && ctx.Request.Path.StartsWithSegments("/agent/api", out var rest))
+    if ((ctx.Connection.LocalPort == Port || (lanCert is not null && ctx.Connection.LocalPort == lanCfg.Port))
+        && ctx.Request.Path.StartsWithSegments("/agent/api", out var rest))
         ctx.Request.Path = "/api" + rest;
     return next(ctx);
 });
@@ -254,7 +257,7 @@ app.Use((ctx, next) =>
 var timings = new RequestTimings();
 app.Use(async (ctx, next) =>
 {
-    if (!ctx.Request.Path.StartsWithSegments("/api") || ctx.Request.Path.StartsWithSegments("/api/stream") || ctx.Request.Path == "/api/bridge/stream") { await next(ctx); return; }
+    if (!ctx.Request.Path.StartsWithSegments("/api") || ctx.Request.Path.StartsWithSegments("/api/stream") || ctx.Request.Path == "/api/bridge/stream" || ctx.Request.Path.StartsWithSegments("/api/atlas")) { await next(ctx); return; }
     var started = System.Diagnostics.Stopwatch.GetTimestamp();
     try { await next(ctx); }
     finally
@@ -370,18 +373,26 @@ app.MapGet("/", () =>
     using var r = new StreamReader(s);
     return Results.Content(r.ReadToEnd(), "text/html; charset=utf-8");
 });
-// The phone's panel (embedded at build time) for the live preview in the layout editor; local port only.
-app.MapGet("/panel/{*file}", (string? file, HttpRequest req) =>
+// The phone's panel (embedded at build time) for the live preview in the layout editor and LAN PWA access.
+app.MapGet("/panel/{*file}", (string? file, HttpRequest req, HttpResponse res) =>
 {
     if (string.IsNullOrEmpty(file) && !req.Path.Value!.EndsWith('/')) return Results.Redirect("/panel/" + req.QueryString);
     file = string.IsNullOrEmpty(file) ? "index.html" : file;
-    // index.html, main.js, style.css… and the widget modules in widgets/
-    if (!System.Text.RegularExpressions.Regex.IsMatch(file, @"^(widgets/)?[A-Za-z0-9_.-]+$") || file.Contains("..")) return Results.NotFound();
+    // index.html, main.js, style.css… plus widgets/ and atlas/ modules
+    if (!System.Text.RegularExpressions.Regex.IsMatch(file, @"^(widgets/|atlas/)?[A-Za-z0-9_.-]+$") || file.Contains("..")) return Results.NotFound();
+    if (string.Equals(file, "atlas/visual-frame.html", StringComparison.OrdinalIgnoreCase))
+    {
+        // Lock 1 (Atlas panel spec): sandboxed agent HTML frame has zero network, zero object/base/form.
+        res.Headers["Content-Security-Policy"] = "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; font-src data:; connect-src 'none'; form-action 'none'; base-uri 'none'; frame-src 'none'; object-src 'none'";
+        res.Headers.Remove("X-Frame-Options");
+    }
     var type = Path.GetExtension(file) switch
     {
         ".html" => "text/html; charset=utf-8",
         ".js" => "text/javascript; charset=utf-8",
         ".css" => "text/css; charset=utf-8",
+        ".webmanifest" => "application/manifest+json; charset=utf-8",
+        ".svg" => "image/svg+xml",
         _ => "application/octet-stream",
     };
     return AppPaths.Resource("www/" + file) is { } s ? Results.Stream(s, type) : Results.NotFound();
@@ -610,6 +621,12 @@ app.MapPost("/api/refresh", (bool? reload, PushStore push) =>
     Wake.Now();
     return Results.Json(push.Emit(reload == true ? "reload" : "refresh"));
 });
+
+// ---------------------------------------------------------------- AtlasOS direct proxy (credentials stay on PC)
+app.MapGet("/api/atlas/status", (AtlasProxy atlas) => Results.Json(atlas.Status()));
+app.Map("/api/atlas/live", (HttpContext ctx, AtlasProxy atlas, CancellationToken ct) => atlas.HandleLiveWebSocketAsync(ctx, ct));
+app.MapMethods("/api/atlas/{**subpath}", ["GET", "POST", "PUT", "PATCH", "DELETE"],
+    (HttpContext ctx, string subpath, AtlasProxy atlas, CancellationToken ct) => atlas.HandleHttpAsync(ctx, subpath, ct));
 
 // ---------------------------------------------------------------- phone panel API
 object State(IServiceProvider sp, long? ev, bool includeAndroid = true)
